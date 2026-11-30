@@ -1,6 +1,11 @@
 package dev.geely.carsurfacelab;
 
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -9,6 +14,8 @@ import androidx.car.app.CarToast;
 import androidx.car.app.Screen;
 import androidx.car.app.constraints.ConstraintManager;
 import androidx.car.app.model.Action;
+import androidx.car.app.model.ActionStrip;
+import androidx.lifecycle.Lifecycle;
 import androidx.car.app.model.ItemList;
 import androidx.car.app.model.ListTemplate;
 import androidx.car.app.model.Row;
@@ -23,7 +30,10 @@ import java.util.List;
  * One secondary line is allowed to wrap to two lines in ListTemplate.
  */
 public final class CarLibraryScreen extends Screen {
+    private static final ExecutorService SCAN_WORKER = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
     private int page;
+    private boolean scanRunning;
     public CarLibraryScreen(@NonNull CarContext context) { super(context); }
 
     private static String[] splitName(String title) {
@@ -33,6 +43,32 @@ public final class CarLibraryScreen extends Screen {
         if (cut < 15) cut = 34;
         return new String[]{name.substring(0, cut).trim(),
                 name.substring(cut).trim()};
+    }
+
+    /**
+     * Rebuild the existing SAF-backed phone folder without opening the phone UI.
+     * Run off the host binder thread, keeping the selected playback URI intact.
+     * The user initially grants the SAF tree permission from the phone.
+     */
+    private void refreshFolderOnCar() {
+        if (scanRunning) return;
+        scanRunning = true;
+        invalidate();
+        final CarContext car = getCarContext();
+        SCAN_WORKER.execute(() -> {
+            final int count = MediaCatalog.scanFolder(car);
+            final String problem = MediaCatalog.prefs(car)
+                    .getString("catalog_error", "Папка недоступна");
+            main.post(() -> {
+                scanRunning = false;
+                if (getLifecycle().getCurrentState() == Lifecycle.State.DESTROYED) return;
+                page = 0;
+                invalidate();
+                CarToast.makeText(car, count >= 0 ?
+                        "Обновлено: " + count + " видео" :
+                        "Ошибка обновления: " + problem, CarToast.LENGTH_LONG).show();
+            });
+        });
     }
 
     @NonNull @Override public Template onGetTemplate() {
@@ -80,9 +116,18 @@ public final class CarLibraryScreen extends Screen {
                     .build());
         }
 
+        // Header action is supported by the stock host and by AARE's
+        // ListTemplateView. No extra item takes space away from the movie list.
+        ActionStrip toolbar = new ActionStrip.Builder()
+                .addAction(new Action.Builder()
+                        .setTitle(scanRunning ? "Обновление…" : "Обновить")
+                        .setOnClickListener(this::refreshFolderOnCar)
+                        .build())
+                .build();
         return new ListTemplate.Builder()
                 .setTitle(pages==1?"Мои фильмы":"Мои фильмы · "+(page+1)+"/"+pages)
                 .setHeaderAction(Action.BACK)
+                .setActionStrip(toolbar)
                 .setSingleList(list.build())
                 .build();
     }

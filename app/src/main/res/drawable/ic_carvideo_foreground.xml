@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Entire background belongs to the adaptive launcher mask. No inner square. -->
+    <path android:fillColor="#00FFFFFF"
+        android:strokeColor="#67E5F2" android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:pathData="M54,27 A27,27 0,1 1,53.9 27" />
+    <path android:fillColor="#E5FBFF"
+        android:pathData="M46,38 L73,54 L46,70 Z" />
+    <path android:fillColor="#50CBE8"
+        android:pathData="M46,38 L52,41.6 L52,66.4 L46,70 Z" />
+</vector>
