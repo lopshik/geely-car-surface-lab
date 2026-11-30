@@ -116,3 +116,13 @@ Source license: [Apache License 2.0](LICENSE). Third-party acknowledgments: [NOT
 - Test package: `dev.geely.carvideo.rc4`, version `1.0.0-rc4-polish`. Independent install means the user must grant **one initial SAF folder selection** for RC4 on the phone. Thereafter the car's own Refresh button suffices. RC3 does not change.
 - AARE remains an alternative *host*, not a new player. The approved local MediaPlayer + AndroidX Car App Library remains; AARE/source+car focus/gear lifecycle must be assessed separately to avoid unintentional playback while vehicle is in motion.
 - Not merged into stable source or treated as accepted on Geely until a real device check.
+
+
+## RC5 seek fix candidate (isolated; official RC3 untouched)
+
+- The actual RC3 2026-11-30 log shows `Audio service running: false`, `Fallback playback STARTED`, then `Seek requested without service player`. This is reproducible source-code path failure: fallback MediaPlayer lacked skip logic.
+- Route +/-10s to the active playback engine: foreground service when owning the screen, or fallback MediaPlayer when foreground service is absent.
+- Fallback guards unprepared player, clamps seek to duration, debounces taps, persists seek target and bookmarks; on car Surface lost, persists actual position and marks resume paused; when re-created, restore bookmark asynchronously and remain paused until explicit Play.
+- The primary owner-tested foreground service remains unchanged. This is *not* an AARE parked/in-motion bypass; automatic playback remains suppressed after Surface interruption in fallback.
+- Test app ID `dev.geely.carvideo.rc5`; debug signed separately. Requires selecting SAF folder once, leaving RC3 and RC4 installed and unchanged.
+- Must verify on a stationary Geely under Android Auto and AARE: fallback seek in both directions, repeated taps, surface interruption and paused position restore, then main FGS seek regression. Offline build ≠ device validation.
