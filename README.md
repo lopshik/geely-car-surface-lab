@@ -108,3 +108,11 @@ Source license: [Apache License 2.0](LICENSE). Third-party acknowledgments: [NOT
 - Summaries and bounded 14K-char sample history. No additional storage permissions or continuous background task after service stops.
 - Metrics from the Google Android Auto host, real FPS, frame drop rates, GPU% and projected link bitrate are NOT available using ordinary APIs. No claim of measuring pure CarVideo power use; phone charging changes energy measurement substantially.
 - The owner-tested release candidate remains unchanged in main; RC3 is a distinct debug-signed install for evaluation.
+
+## RC4 polish (separate test package; RC3 stays owner-approved)
+
+- Car library screen: **Обновить** action in its header rescans the already approved phone SAF folder without entering the phone UI. The work runs on a background executor, then invalidates the same ListTemplate on the main thread. Existing film selection, bookmarks, surface playback and engine are untouched. Newly created files appear only if within the existing 250-entry folder scan.
+- App icon: replaced original painted square-in-circle with an adaptive launcher icon (full-bleed gradient background and a simple centered play glyph). No logo square is drawn. Still uses a legacy circular vector fallback.
+- Test package: `dev.geely.carvideo.rc4`, version `1.0.0-rc4-polish`. Independent install means the user must grant **one initial SAF folder selection** for RC4 on the phone. Thereafter the car's own Refresh button suffices. RC3 does not change.
+- AARE remains an alternative *host*, not a new player. The approved local MediaPlayer + AndroidX Car App Library remains; AARE/source+car focus/gear lifecycle must be assessed separately to avoid unintentional playback while vehicle is in motion.
+- Not merged into stable source or treated as accepted on Geely until a real device check.
