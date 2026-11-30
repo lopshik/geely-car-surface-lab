@@ -12,6 +12,7 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 
@@ -42,10 +43,16 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
     private final Rect stable = new Rect(), visible = new Rect();
     private Surface surface;
     private MediaPlayer player;
+    private Uri fallbackUri;
+    private boolean fallbackPrepared;
+    private long fallbackLastSkipUptime = -10000L;
+    private long fallbackLastSkipTarget = -1L;
     private boolean servicePlayback, videoMode, closed, screenStarted;
     private boolean controlsVisible;
     private CarIcon rewindTenIcon, forwardTenIcon, playbackSpeedIcon;
-    private static final long CONTROLS_HIDE_MS = 12000L;
+    // Host-owned top/bottom action strips usually auto-hide after about 10 s.
+    // Remove both app-controlled groups together just before that timeout.
+    private static final long CONTROLS_HIDE_MS = 9000L;
     private final Runnable hideControls = () -> {
         if (controlsVisible && !closed) {
             controlsVisible = false;
@@ -99,7 +106,7 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
                 if (servicePlayback && service != null) {
                     service.suspendForCarUi("Car screen stopped / OEM camera or library");
                 }
-                releasePlayer();
+                releasePlayer(true);
                 record("Screen stopped; playback position saved");
             }
             @Override public void onDestroy(@NonNull LifecycleOwner owner) {
@@ -107,7 +114,7 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
                 sourceGeneration++;
                 prefs().unregisterOnSharedPreferenceChangeListener(selectionListener);
                 handler.removeCallbacksAndMessages(null);
-                releasePlayer();
+                releasePlayer(true);
                 surface = null;
                 prefs().edit().putBoolean("surface_connected", false).apply();
                 c.getCarService(AppManager.class).setSurfaceCallback(null);
@@ -260,19 +267,45 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
 
     private void seekOnSurface(long delta) {
         PlaybackForegroundService service = PlaybackForegroundService.active();
-        if (service != null) {
+        if (servicePlayback && service != null) {
             if (service.skipBy(delta)) {
                 showControls("Car skip button " + (delta/1000) + "s");
             }
-        } else {
-            record("Seek requested without service player");
-            showControls("No service player for seek");
+            return;
+        }
+        // If Android Auto/AARE opens the car screen before the phone's FGS,
+        // playback uses the local fallback MediaPlayer. It MUST have seek too.
+        if (player == null || !fallbackPrepared || fallbackUri == null) {
+            record("Seek unavailable: fallback not prepared; foreground service=" +
+                    (service != null));
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - fallbackLastSkipUptime < 450L) return;
+        try {
+            long baseline = now - fallbackLastSkipUptime < 1800L &&
+                    fallbackLastSkipTarget >= 0 ? fallbackLastSkipTarget :
+                    player.getCurrentPosition();
+            long duration = player.getDuration();
+            long requested = baseline + delta;
+            long target = Math.max(0L, duration > 0 ?
+                    Math.min(requested,duration) : requested);
+            player.seekTo(target, MediaPlayer.SEEK_CLOSEST);
+            fallbackLastSkipUptime = now;
+            fallbackLastSkipTarget = target;
+            prefs().edit()
+                    .putLong(PlaybackForegroundService.positionKey(fallbackUri),target)
+                    .putLong("last_position_ms",target)
+                    .putString("last_position_reason","fallback-user-seek").apply();
+            showControls("Fallback skip " + (delta/1000) + "s -> " + target + "ms");
+        } catch (RuntimeException e) {
+            fail("fallback seek",e);
         }
     }
 
     @Override public void onSurfaceAvailable(@NonNull SurfaceContainer s) {
         sourceGeneration++;
-        releasePlayer();
+        releasePlayer(true);
         surface = s.getSurface();
         width = s.getWidth();
         height = s.getHeight();
@@ -336,6 +369,10 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
         try {
             MediaPlayer mp = new MediaPlayer();
             player = mp;
+            fallbackUri = uri;
+            fallbackPrepared = false;
+            fallbackLastSkipUptime = -10000L;
+            fallbackLastSkipTarget = -1L;
             step = "audio attributes";
             mp.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -349,14 +386,27 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
             mp.setOnVideoSizeChangedListener((p, w, h) -> record("Fallback decoded " + w + "x" + h));
             mp.setOnPreparedListener(p -> {
                 if (closed || player != p) return;
-                String stage = "setVideoScalingMode";
                 try {
                     p.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING);
-                    stage = "start";
-                    p.start();
-                    record("Fallback playback STARTED");
+                    final boolean start = !prefs().getBoolean("resume_interrupted",false);
+                    long position = prefs().getLong(
+                            PlaybackForegroundService.positionKey(uri),0L);
+                    if(position > 0L) {
+                        // Seek completion can arrive after Surface destruction.
+                        // Guard identity and remove the one-shot callback.
+                        p.setOnSeekCompleteListener(ready -> {
+                            if (closed || player != ready) return;
+                            ready.setOnSeekCompleteListener(null);
+                            finishFallbackPreparing(ready,start);
+                        });
+                        p.seekTo(position,MediaPlayer.SEEK_CLOSEST_SYNC);
+                        record("Fallback restore requested at " + position +
+                                "ms; autoPlay=" + start);
+                    } else {
+                        finishFallbackPreparing(p,start);
+                    }
                 } catch (RuntimeException e) {
-                    fail("fallback prepared: " + stage, e);
+                    fail("fallback prepared/restore",e);
                 }
             });
             mp.setOnErrorListener((p, what, extra) -> {
@@ -373,6 +423,43 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
             releasePlayer();
             // No Canvas fallback: painting here reintroduces producer contention.
         }
+    }
+
+    private void finishFallbackPreparing(MediaPlayer ready, boolean autoplay) {
+        if (closed || ready != player) return;
+        fallbackPrepared = true;
+        try {
+            if(autoplay) {
+                ready.start();
+                record("Fallback playback STARTED");
+            } else {
+                record("Fallback restored PAUSED (car interruption priority)");
+            }
+        } catch (RuntimeException e) {
+            fallbackPrepared = false;
+            fail("fallback start",e);
+        }
+    }
+
+    /** Persist the fallback timestamp before its Surface or player goes away. */
+    private void storeFallbackPosition(String reason, boolean interrupted) {
+        if (player == null || fallbackUri == null) return;
+        SharedPreferences.Editor editor = prefs().edit();
+        if(fallbackPrepared) {
+            try {
+                long position = Math.max(0L,player.getCurrentPosition());
+                // The immediately returned position can lag a recent async seek.
+                // Never overwrite its requested position while it is pending.
+                if(fallbackLastSkipTarget >= 0 &&
+                        SystemClock.uptimeMillis()-fallbackLastSkipUptime < 1800L)
+                    position = fallbackLastSkipTarget;
+                editor.putLong(PlaybackForegroundService.positionKey(fallbackUri),position)
+                        .putLong("last_position_ms",position)
+                        .putString("last_position_reason",reason);
+            }catch(RuntimeException e){record("Fallback position unavailable");}
+        }
+        if(interrupted) editor.putBoolean("resume_interrupted",true);
+        editor.apply();
     }
 
     private void fail(String stage, Throwable exception) {
@@ -433,9 +520,17 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
             record("Play/Pause failed: audio service unavailable"); return;
         }
         if (player == null) { record("Play/Pause: no player"); return; }
+        if(!fallbackPrepared) { record("Fallback play/pause: preparing"); return; }
         try {
-            if (player.isPlaying()) { player.pause(); record("Fallback paused"); }
-            else { player.start(); record("Fallback resumed"); }
+            if (player.isPlaying()) {
+                player.pause();
+                storeFallbackPosition("fallback-user-pause",false);
+                record("Fallback paused");
+            } else {
+                player.start();
+                prefs().edit().putBoolean("resume_interrupted",false).apply();
+                record("Fallback resumed");
+            }
         } catch (RuntimeException e) { fail("fallback play/pause", e); }
     }
 
@@ -447,21 +542,28 @@ public final class VideoSurfaceScreen extends Screen implements SurfaceCallback 
         if (servicePlayback && svc != null) {
             svc.suspendForCarUi("Surface destroyed / OEM rear camera");
         }
-        releasePlayer();
+        releasePlayer(true);
         surface = null;
         prefs().edit().putBoolean("surface_connected", false).apply();
         record("Surface destroyed; playback position retained");
     }
 
-    private void releasePlayer() {
+    private void releasePlayer() { releasePlayer(false); }
+
+    private void releasePlayer(boolean carInterrupted) {
         if (servicePlayback) {
             PlaybackForegroundService svc = PlaybackForegroundService.active();
             if (svc != null) svc.stopPlayback();
         }
         servicePlayback = false;
         if (player != null) {
+            storeFallbackPosition("fallback-player-release",carInterrupted);
             try { player.release(); } catch (RuntimeException ignored) {}
             player = null;
         }
+        fallbackUri = null;
+        fallbackPrepared = false;
+        fallbackLastSkipTarget = -1L;
+        fallbackLastSkipUptime = -10000L;
     }
 }
